@@ -1,0 +1,16 @@
+services:
+  dumpster:
+    environment:
+      MOVIES_DIR: /movies
+      TV_DIR: /tv
+    volumes:
+      - type: bind
+        source: ${DUMPSTER_MOVIES_STORAGE:?Set the host path for the Movies library}
+        target: /movies
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DUMPSTER_TV_STORAGE:?Set the host path for the TV Shows library}
+        target: /tv
+        bind:
+          create_host_path: false

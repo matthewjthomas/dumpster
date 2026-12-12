@@ -39,14 +39,17 @@ type app struct {
 	authBypass   bool
 	allowedUsers map[string]struct{}
 	logger       *log.Logger
+	media        *mediaMode
 	uploadMu     sync.Mutex
 	uploadLocks  sync.Map
+	pendingFiles map[string]bool // Multipart files awaiting completion of the whole request.
 }
 
 type fileInfo struct {
-	Name       string    `json:"name"`
-	Size       int64     `json:"size"`
-	ModifiedAt time.Time `json:"modifiedAt"`
+	Name       string      `json:"name"`
+	Size       int64       `json:"size"`
+	ModifiedAt time.Time   `json:"modifiedAt"`
+	Media      *mediaGuess `json:"media,omitempty"`
 }
 
 type currentUser struct {
@@ -69,6 +72,13 @@ func main() {
 	if err := os.MkdirAll(dataDir, directoryMode); err != nil {
 		log.Fatalf("create data directory: %v", err)
 	}
+	media, err := mediaFromEnv(dataDir)
+	if err != nil {
+		log.Fatalf("configure media mode: %v", err)
+	}
+	if media != nil {
+		defer media.close()
+	}
 
 	a := &app{
 		dataDir:      dataDir,
@@ -76,6 +86,7 @@ func main() {
 		authBypass:   envBool("AUTH_BYPASS"),
 		allowedUsers: parseAllowedUsers(os.Getenv("ALLOWED_USERS")),
 		logger:       log.New(os.Stdout, "", log.LstdFlags),
+		media:        media,
 	}
 
 	addr := envOr("LISTEN_ADDR", ":8080")
@@ -106,6 +117,11 @@ func (a *app) routes() http.Handler {
 	mux.Handle("PATCH /api/uploads/{id}", a.requireAuth(http.HandlerFunc(a.appendUpload)))
 	mux.Handle("DELETE /api/uploads/{id}", a.requireAuth(http.HandlerFunc(a.cancelUpload)))
 	mux.Handle("GET /files/{path...}", a.requireAuth(http.HandlerFunc(a.downloadFile)))
+	if a.media != nil {
+		mux.Handle("POST /api/media/search", a.requireAuth(http.HandlerFunc(a.searchMedia)))
+		mux.Handle("POST /api/media/preview", a.requireAuth(http.HandlerFunc(a.previewMedia)))
+		mux.Handle("POST /api/media/move", a.requireAuth(http.HandlerFunc(a.moveMedia)))
+	}
 
 	static, err := fs.Sub(webFiles, "web")
 	if err != nil {
@@ -215,6 +231,10 @@ func (a *app) listFiles(w http.ResponseWriter, _ *http.Request) {
 			return nil
 		}
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			// A move may remove the entry between ReadDir and Info.
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -222,11 +242,21 @@ func (a *app) listFiles(w http.ResponseWriter, _ *http.Request) {
 		if err != nil {
 			return err
 		}
-		files = append(files, fileInfo{
+		file := fileInfo{
 			Name:       filepath.ToSlash(relative),
 			Size:       info.Size(),
 			ModifiedAt: info.ModTime().UTC(),
-		})
+		}
+		if a.media != nil && info.Mode().IsRegular() && validMediaSource(file.Name) {
+			a.uploadMu.Lock()
+			pending := a.pendingFiles[file.Name]
+			a.uploadMu.Unlock()
+			if pending {
+				return nil
+			}
+			file.Media = guessMedia(file.Name)
+		}
+		files = append(files, file)
 		return nil
 	})
 	if err != nil {
@@ -291,6 +321,13 @@ func (a *app) uploadFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "No files were provided."})
 		return
 	}
+	if a.media != nil {
+		a.uploadMu.Lock()
+		for _, file := range uploaded {
+			delete(a.pendingFiles, file.Name)
+		}
+		a.uploadMu.Unlock()
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"files": uploaded})
 }
 
@@ -344,21 +381,31 @@ func (a *app) storePart(part *multipart.Part, requestedPath string, remaining in
 		return uploadResult{}, fmt.Errorf("choose destination name: %w", err)
 	}
 	finalPath := filepath.Join(directory, finalName)
-	if err := os.Rename(tmpName, finalPath); err != nil {
-		return uploadResult{}, fmt.Errorf("save upload: %w", err)
-	}
 	storedPath, err := filepath.Rel(a.dataDir, finalPath)
 	if err != nil {
 		return uploadResult{}, fmt.Errorf("resolve saved upload: %w", err)
 	}
-	return uploadResult{Name: filepath.ToSlash(storedPath), Size: written}, nil
+	storedPath = filepath.ToSlash(storedPath)
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		return uploadResult{}, fmt.Errorf("save upload: %w", err)
+	}
+	if a.media != nil {
+		if a.pendingFiles == nil {
+			a.pendingFiles = make(map[string]bool)
+		}
+		a.pendingFiles[storedPath] = true
+	}
+	return uploadResult{Name: storedPath, Size: written}, nil
 }
 
 func (a *app) removeUploaded(files []uploadResult) {
+	a.uploadMu.Lock()
+	defer a.uploadMu.Unlock()
 	for _, file := range files {
 		if err := os.Remove(filepath.Join(a.dataDir, file.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			a.logger.Printf("rollback upload %q: %v", file.Name, err)
 		}
+		delete(a.pendingFiles, file.Name)
 	}
 }
 

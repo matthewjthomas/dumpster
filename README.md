@@ -16,7 +16,7 @@ A small, self-hosted file drop. Dumpster exposes a web UI and HTTP upload endpoi
 - Direct requests are denied by default, even if container port 8080 is accidentally published
 - Optional Tailscale login allowlist
 
-Dumpster intentionally does not offer deletion of completed files. Files are ordinary files on the mounted volume; manage them there. Paused, incomplete uploads can be cancelled from the web UI.
+Dumpster does not offer a delete action for completed files. Files are ordinary files on the mounted volume; manage them there or use the optional media mode to move finished videos into a library. Paused, incomplete uploads can be cancelled from the web UI.
 
 ## Quick start from source
 
@@ -125,6 +125,43 @@ The browser sends files in 32 MiB chunks. If a request fails, the partial file a
 
 Incomplete uploads survive container restarts because their bytes and metadata are stored under `/data`. They are never shown as completed files or offered for download.
 
+## Optional media mode
+
+Media mode is off by default. When enabled, authenticated Dumpster users can move completed videos out of `/data` and into a Movies or TV Shows library.
+
+1. Choose **Move to library** next to a video under **In the dumpster**.
+2. Pick Movies or TV Shows. Dumpster suggests a title, year, and TV episode numbers from the filename when it recognizes them. Correct them as needed, then select **Search TMDB**. If a year filter hides the correct match, clear the year and search again.
+3. Choose the correct match. For TV, enter or check the season and episode; Dumpster verifies that episode in TMDB. Enter season `0` for specials. Use one file per episode; Dumpster does not split multi-episode files or move subtitles and other sidecars.
+4. Select **Preview destination** and review the exact path. Select **Confirm move** only when it looks right. If a file already exists at that path, Dumpster leaves it and the upload untouched.
+
+Example paths, relative to their respective library roots:
+
+```text
+Movies:   Dune (2021)/Dune (2021).mkv
+TV Shows: Severance (2022)/Season 01/Severance (2022) - S01E02 - Half Loop.mkv
+```
+
+Dumpster sends the search title and optional year, or selected TMDB ID and episode numbers, to TMDB. It does not send the video or the configured filesystem paths. This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+### Enable with Compose
+
+Copy the **API Read Access Token** from your [TMDB API settings](https://www.themoviedb.org/settings/api) and set these in `.env`:
+
+```env
+MEDIA_MODE=true
+TMDB_READ_TOKEN=your-read-access-token
+DUMPSTER_MOVIES_STORAGE=/mnt/user/media/Movies
+DUMPSTER_TV_STORAGE="/mnt/user/media/TV Shows"
+```
+
+Run `docker compose -f docker-compose.yml -f docker-compose.media.yml up -d --build`. The override mounts both libraries read/write at `/movies` and `/tv` inside the container. Continue using both Compose files for media-enabled deployments. To disable, set `MEDIA_MODE=false` and recreate with the base `docker compose up -d` command.
+
+### Enable with Unraid or another container setup
+
+Add separate read/write path mappings for the Movies and TV Shows libraries, then set `MEDIA_MODE=true`, `TMDB_READ_TOKEN`, `MOVIES_DIR=/movies`, and `TV_DIR=/tv` (or use your actual container paths). For a native run, set those two variables to the local library paths.
+
+Both library folders must already exist and be separate from each other and `/data`. Give the app's `PUID:PGID` access to create library folders and files; Dumpster does not change library ownership. The destination filesystem needs to support hard links within a folder and have enough space to stage a complete copy before the original is removed. Uploads and libraries may be on different mounts.
+
 ## Upload API
 
 Upload one or more fields named `files`. An optional `path` field preserves a relative folder path:
@@ -161,6 +198,10 @@ Endpoints:
 - `MAX_UPLOAD_MB` — maximum size of one file; defaults to `1024`
 - `ALLOWED_USERS` — optional comma-separated Tailscale login emails; empty allows all tailnet members
 - `AUTH_BYPASS` — disables authentication when true; development only
+- `MEDIA_MODE` — enable matching and moving uploaded videos; defaults to `false`
+- `TMDB_READ_TOKEN` — TMDB API Read Access Token, required when media mode is enabled
+- `MOVIES_DIR`, `TV_DIR` — library directories visible to the app (container paths for Docker)
+- `DUMPSTER_MOVIES_STORAGE`, `DUMPSTER_TV_STORAGE` — host-side library paths for the optional Compose override
 
 ## Manual Tailscale login
 

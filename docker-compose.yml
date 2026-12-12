@@ -11,6 +11,8 @@ services:
       PGID: ${PGID:-100}
       # Optional comma-separated Tailscale logins. Empty allows every tailnet member.
       ALLOWED_USERS: ${ALLOWED_USERS:-}
+      MEDIA_MODE: ${MEDIA_MODE:-false}
+      TMDB_READ_TOKEN: ${TMDB_READ_TOKEN:-}
       # Development only: uncomment this and the port mapping to bypass Tailscale.
       # AUTH_BYPASS: "true"
     volumes:

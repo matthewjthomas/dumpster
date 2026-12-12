@@ -42,10 +42,60 @@
         </div>
         <button id="refreshButton" class="quiet-button" type="button">Refresh</button>
       </div>
+      <p id="libraryNotice" class="library-notice" role="status" hidden></p>
       <div id="emptyState" class="empty-state" hidden>The dumpster is empty.</div>
       <div id="fileList" class="file-list"></div>
     </section>
   </main>
+
+  <dialog id="mediaDialog" class="media-dialog" aria-labelledby="mediaHeading">
+    <h2 id="mediaHeading">Move to library</h2>
+    <p id="mediaSource" class="media-source"></p>
+    <div id="mediaControls">
+      <form id="mediaSearch" class="media-form">
+        <label>Library
+          <select id="mediaKind">
+            <option value="movie">Movies</option>
+            <option value="tv">TV Shows</option>
+          </select>
+        </label>
+        <label>Title
+          <input id="mediaQuery" type="search" maxlength="250" required autofocus>
+        </label>
+        <label>Year (optional)
+          <input id="mediaYear" type="number" min="1" max="9999" step="1" inputmode="numeric">
+        </label>
+        <button class="quiet-button" type="submit">Search TMDB</button>
+      </form>
+
+      <div id="mediaResults" class="media-step" hidden>
+        <label>Database match
+          <select id="mediaMatch"></select>
+        </label>
+        <p id="mediaOverview" class="media-overview" hidden></p>
+        <div id="mediaEpisodeFields" class="media-episode" hidden>
+          <label>Season
+            <input id="mediaSeason" type="number" min="0" max="999" step="1" inputmode="numeric" required>
+          </label>
+          <label>Episode
+            <input id="mediaEpisode" type="number" min="1" max="999" step="1" inputmode="numeric" required>
+          </label>
+        </div>
+        <button id="mediaPreview" class="quiet-button" type="button" disabled>Preview destination</button>
+      </div>
+    </div>
+
+    <div id="mediaDestination" class="media-step" hidden>
+      <span class="eyebrow">DESTINATION</span>
+      <code id="mediaDestinationPath"></code>
+      <p>The original will be removed from Dumpster after the library copy is saved.</p>
+    </div>
+    <p id="mediaStatus" class="media-status" role="status"></p>
+    <div class="media-actions">
+      <button id="mediaCancel" class="quiet-button" type="button">Cancel</button>
+      <button id="mediaConfirm" class="quiet-button media-confirm" type="button" hidden>Confirm move</button>
+    </div>
+  </dialog>
 
   <footer>
     <span id="tailscaleStatus" class="tailscale-badge disconnected"><i></i> Tailscale Status: Disconnected</span>

@@ -7,6 +7,13 @@ const queue = document.querySelector("#queue");
 const concurrentUploads = document.querySelector("#concurrentUploads");
 const jobs = new Map();
 const chunkSize = 32 * 1024 * 1024;
+const mediaElements = Object.fromEntries([
+  "Dialog", "Source", "Controls", "Search", "Kind", "Query", "Year", "Results", "Match",
+  "Overview", "EpisodeFields", "Season", "Episode", "Preview", "Destination",
+  "DestinationPath", "Status", "Cancel", "Confirm",
+].map((name) => [name, document.querySelector(`#media${name}`)]));
+let mediaSession;
+let fileListVersion = 0;
 
 concurrentUploads.value = savedConcurrency();
 concurrentUploads.addEventListener("change", () => {
@@ -43,6 +50,26 @@ for (const eventName of ["dragleave", "drop"]) {
 }
 dropZone.addEventListener("drop", (event) => uploadFiles(event.dataTransfer.files));
 document.querySelector("#refreshButton").addEventListener("click", loadFiles);
+
+mediaElements.Search.addEventListener("submit", searchMedia);
+mediaElements.Kind.addEventListener("change", resetMediaSearch);
+mediaElements.Query.addEventListener("input", resetMediaSearch);
+mediaElements.Year.addEventListener("input", resetMediaSearch);
+mediaElements.Match.addEventListener("change", selectMediaMatch);
+mediaElements.Season.addEventListener("input", clearMediaPreview);
+mediaElements.Episode.addEventListener("input", clearMediaPreview);
+mediaElements.Preview.addEventListener("click", previewMedia);
+mediaElements.Confirm.addEventListener("click", moveMedia);
+mediaElements.Cancel.addEventListener("click", () => mediaElements.Dialog.close());
+mediaElements.Dialog.addEventListener("cancel", (event) => {
+  if (mediaSession?.moving) event.preventDefault();
+});
+mediaElements.Dialog.addEventListener("close", () => {
+  if (mediaElements.Dialog.open) return;
+  const trigger = mediaSession?.trigger;
+  mediaSession = null;
+  (trigger?.isConnected ? trigger : document.querySelector("#refreshButton")).focus();
+});
 
 async function api(url, options = {}) {
   const response = await fetch(url, options);
@@ -321,12 +348,14 @@ function showQueueError(message) {
 }
 
 async function loadFiles() {
+  const version = ++fileListVersion;
   try {
     const result = await api("/api/files");
+    if (version !== fileListVersion) return;
     fileList.replaceChildren(...result.files.map(fileRow));
     emptyState.hidden = result.files.length !== 0;
   } catch (error) {
-    showQueueError(error.message);
+    if (version === fileListVersion) showQueueError(error.message);
   }
 }
 
@@ -349,8 +378,149 @@ function fileRow(file) {
   download.href = name.href;
   download.textContent = "Download ↓";
 
-  row.append(name, meta, download);
+  const actions = document.createElement("div");
+  actions.className = "file-actions";
+  actions.append(download);
+  if (file.media) {
+    actions.classList.add("with-media");
+    const move = actionButton("Move to library", "library-button");
+    move.setAttribute("aria-label", `Move ${file.name} to library`);
+    move.addEventListener("click", () => openMedia(file, move));
+    actions.append(move);
+  }
+  row.append(name, meta, actions);
   return row;
+}
+
+function mediaAPI(action, body) {
+  return api(`/api/media/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+function openMedia(file, trigger) {
+  mediaSession = { file, trigger, searchVersion: 0, previewVersion: 0 };
+  mediaElements.Source.textContent = file.name;
+  mediaElements.Kind.value = file.media.kind;
+  mediaElements.Query.value = file.media.query;
+  mediaElements.Year.value = file.media.year ?? "";
+  mediaElements.Season.value = file.media.season ?? "";
+  mediaElements.Episode.value = file.media.episode ?? "";
+  resetMediaSearch();
+  mediaElements.Dialog.showModal();
+  mediaElements.Query.focus();
+}
+
+function mediaStatus(message, error = false) {
+  mediaElements.Status.textContent = message;
+  mediaElements.Status.classList.toggle("error", error);
+}
+
+function clearMediaPreview() {
+  mediaSession.previewVersion++;
+  mediaSession.token = null;
+  mediaElements.Destination.hidden = true;
+  mediaElements.Confirm.hidden = true;
+  mediaStatus("");
+}
+
+function resetMediaSearch() {
+  mediaSession.searchVersion++;
+  mediaSession.matches = [];
+  mediaElements.Results.hidden = true;
+  mediaElements.EpisodeFields.hidden = mediaElements.Kind.value !== "tv";
+  mediaElements.Match.replaceChildren();
+  selectMediaMatch();
+}
+
+function selectMediaMatch() {
+  clearMediaPreview();
+  const id = Number(mediaElements.Match.value);
+  const match = mediaSession.matches.find((item) => item.id === id);
+  mediaElements.Preview.disabled = !match;
+  mediaElements.Overview.textContent = match?.overview || "";
+  mediaElements.Overview.hidden = !match?.overview;
+}
+
+async function searchMedia(event) {
+  event.preventDefault();
+  resetMediaSearch();
+  const session = mediaSession;
+  const version = session.searchVersion;
+  const kind = mediaElements.Kind.value;
+  mediaStatus("Searching TMDB…");
+  try {
+    const { matches } = await mediaAPI("search", {
+      source: session.file.name, kind,
+      query: mediaElements.Query.value.trim(), year: Number(mediaElements.Year.value),
+    });
+    if (mediaSession !== session || version !== session.searchVersion) return;
+    if (!matches.length) {
+      mediaStatus("No matches found. Try a different title or clear the year.");
+      return;
+    }
+    session.matches = matches;
+    const options = matches.map((match) => new Option(`${match.title} (${match.year})`, match.id));
+    mediaElements.Match.replaceChildren(new Option("Choose a match…", ""), ...options);
+    mediaElements.Results.hidden = false;
+    mediaStatus(`${matches.length} ${matches.length === 1 ? "match" : "matches"} found. Choose the correct title.`);
+    mediaElements.Match.focus();
+  } catch (error) {
+    if (mediaSession === session && version === session.searchVersion) mediaStatus(error.message, true);
+  }
+}
+
+async function previewMedia() {
+  const kind = mediaElements.Kind.value;
+  if (kind === "tv" && (!mediaElements.Season.reportValidity() || !mediaElements.Episode.reportValidity())) return;
+  clearMediaPreview();
+  const session = mediaSession;
+  const version = session.previewVersion;
+  mediaStatus("Checking the library destination…");
+  try {
+    const result = await mediaAPI("preview", {
+      source: session.file.name, kind, id: Number(mediaElements.Match.value),
+      ...(kind === "tv" ? { season: Number(mediaElements.Season.value), episode: Number(mediaElements.Episode.value) } : {}),
+    });
+    if (mediaSession !== session || version !== session.previewVersion) return;
+    session.token = result.token;
+    const library = kind === "tv" ? "TV Shows" : "Movies";
+    mediaElements.DestinationPath.textContent = `${library} / ${result.destination}`;
+    mediaElements.Destination.hidden = false;
+    mediaElements.Confirm.hidden = false;
+    mediaStatus("Destination ready for review.");
+    mediaElements.Confirm.focus();
+  } catch (error) {
+    if (mediaSession === session && version === session.previewVersion) mediaStatus(error.message, true);
+  }
+}
+
+async function moveMedia() {
+  const session = mediaSession;
+  if (!session.token || session.moving) return;
+  session.moving = true;
+  mediaElements.Controls.inert = true;
+  mediaElements.Cancel.disabled = true;
+  mediaElements.Confirm.disabled = true;
+  mediaStatus("Moving video… Large files may take a while.");
+  try {
+    const { destination } = await mediaAPI("move", { token: session.token });
+    const library = mediaElements.Kind.value === "tv" ? "TV Shows" : "Movies";
+    const notice = document.querySelector("#libraryNotice");
+    notice.hidden = false;
+    notice.textContent = `Moved to ${library} / ${destination}`;
+    await loadFiles();
+    mediaElements.Dialog.close();
+  } catch (error) {
+    mediaStatus(error.message, true);
+  } finally {
+    session.moving = false;
+    mediaElements.Controls.inert = false;
+    mediaElements.Cancel.disabled = false;
+    mediaElements.Confirm.disabled = false;
+  }
 }
 
 function fileURL(name) {
