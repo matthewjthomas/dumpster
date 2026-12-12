@@ -15,12 +15,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -50,6 +52,7 @@ type fileInfo struct {
 	Size       int64       `json:"size"`
 	ModifiedAt time.Time   `json:"modifiedAt"`
 	Media      *mediaGuess `json:"media,omitempty"`
+	Moving     bool        `json:"moving,omitempty"`
 }
 
 type currentUser struct {
@@ -100,8 +103,25 @@ func main() {
 	if a.authBypass {
 		a.logger.Print("WARNING: AUTH_BYPASS is enabled; all clients can access Dumpster")
 	}
-	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	shutdown, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.ListenAndServe() }()
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	case <-shutdown.Done():
+		stop()
+		if media != nil {
+			media.moves.cancel()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			a.logger.Printf("shut down HTTP server: %v", err)
+		}
 	}
 }
 
@@ -121,6 +141,7 @@ func (a *app) routes() http.Handler {
 		mux.Handle("POST /api/media/search", a.requireAuth(http.HandlerFunc(a.searchMedia)))
 		mux.Handle("POST /api/media/preview", a.requireAuth(http.HandlerFunc(a.previewMedia)))
 		mux.Handle("POST /api/media/move", a.requireAuth(http.HandlerFunc(a.moveMedia)))
+		mux.Handle("GET /api/media/moves", a.requireAuth(http.HandlerFunc(a.listMediaMoves)))
 	}
 
 	static, err := fs.Sub(webFiles, "web")
@@ -217,6 +238,10 @@ func (a *app) tailscaleStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (a *app) listFiles(w http.ResponseWriter, _ *http.Request) {
 	files := make([]fileInfo, 0)
+	var moving map[string]bool
+	if a.media != nil {
+		moving = a.media.moves.sources()
+	}
 	err := filepath.WalkDir(a.dataDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -255,6 +280,7 @@ func (a *app) listFiles(w http.ResponseWriter, _ *http.Request) {
 				return nil
 			}
 			file.Media = guessMedia(file.Name)
+			file.Moving = moving[file.Name]
 		}
 		files = append(files, file)
 		return nil
@@ -264,7 +290,7 @@ func (a *app) listFiles(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].ModifiedAt.After(files[j].ModifiedAt) })
-	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+	writeJSON(w, http.StatusOK, map[string]any{"files": files, "mediaMode": a.media != nil})
 }
 
 func (a *app) uploadFiles(w http.ResponseWriter, r *http.Request) {

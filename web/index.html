@@ -42,7 +42,11 @@
         </div>
         <button id="refreshButton" class="quiet-button" type="button">Refresh</button>
       </div>
-      <p id="libraryNotice" class="library-notice" role="status" hidden></p>
+      <section id="libraryMoves" class="library-moves" aria-labelledby="libraryMovesHeading" hidden>
+        <h3 id="libraryMovesHeading">Library moves</h3>
+        <p id="libraryMoveNotice" class="library-move-notice" role="status" hidden></p>
+        <div id="libraryMoveList" class="library-move-list"></div>
+      </section>
       <div id="emptyState" class="empty-state" hidden>The dumpster is empty.</div>
       <div id="fileList" class="file-list"></div>
     </section>
@@ -88,7 +92,7 @@
     <div id="mediaDestination" class="media-step" hidden>
       <span class="eyebrow">DESTINATION</span>
       <code id="mediaDestinationPath"></code>
-      <p>The original will be removed from Dumpster after the library copy is saved.</p>
+      <p>The move runs in the background. The original is removed only after the library copy is saved.</p>
     </div>
     <p id="mediaStatus" class="media-status" role="status"></p>
     <div class="media-actions">

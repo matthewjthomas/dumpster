@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -23,7 +22,7 @@ type mediaMode struct {
 	uploads, movies, tv *os.Root
 	catalog             tmdbClient
 	key                 [32]byte
-	moving              sync.Map
+	moves               mediaMoveQueue
 }
 
 func mediaFromEnv(dataDir string) (*mediaMode, error) {
@@ -88,6 +87,7 @@ func openMediaMode(dataDir, moviesDir, tvDir string, catalog tmdbClient) (*media
 		}
 		*dir.root = root
 	}
+	m.moves.ctx, m.moves.cancel = context.WithCancel(context.Background())
 	return m, nil
 }
 
@@ -104,6 +104,7 @@ func containsMediaDir(parent os.FileInfo, child string) bool {
 }
 
 func (m *mediaMode) close() {
+	m.moves.close()
 	for _, root := range []*os.Root{m.uploads, m.movies, m.tv} {
 		if root != nil {
 			root.Close()
@@ -302,18 +303,27 @@ var (
 )
 
 func (a *app) mediaMoveError(w http.ResponseWriter, err error) {
+	status, message := a.mediaMoveFailure(err)
+	mediaError(w, status, message)
+}
+
+func (a *app) mediaMoveFailure(err error) (int, string) {
 	switch {
 	case errors.Is(err, os.ErrExist):
-		mediaError(w, http.StatusConflict, "A file already exists at that library destination. Nothing was overwritten.")
+		return http.StatusConflict, "A file already exists at that library destination. Nothing was overwritten."
 	case errors.Is(err, errMediaChanged):
-		mediaError(w, http.StatusConflict, "The video changed or was already moved. Refresh the file list and preview it again.")
+		return http.StatusConflict, "The video changed or was already moved. Refresh the file list and preview it again."
 	case errors.Is(err, errMediaBusy):
-		mediaError(w, http.StatusConflict, "This video is already being moved.")
+		return http.StatusConflict, "This video already has a library move in progress."
 	case errors.Is(err, errMediaFolder):
-		mediaError(w, http.StatusConflict, "A library folder is blocked by a file or symbolic link.")
+		return http.StatusConflict, "A library folder is blocked by a file or symbolic link."
+	case errors.Is(err, errMediaQueueFull):
+		return http.StatusServiceUnavailable, "The library move queue is full. Try again after a move finishes."
+	case errors.Is(err, context.Canceled):
+		return http.StatusServiceUnavailable, "The move stopped before it could finish."
 	default:
 		a.logger.Printf("move media: %v", err)
-		mediaError(w, http.StatusInternalServerError, "Couldn't move the video. Check the library mount, permissions, and free space.")
+		return http.StatusInternalServerError, "Couldn't move the video. Check the library mount, permissions, and free space."
 	}
 }
 
@@ -329,11 +339,12 @@ func (a *app) moveMedia(w http.ResponseWriter, r *http.Request) {
 		mediaError(w, http.StatusBadRequest, "This preview is invalid or expired. Preview the destination again.")
 		return
 	}
-	if err := a.executeMediaMove(r.Context(), plan); err != nil {
+	move, err := a.media.moves.enqueue(plan, a.executeMediaMove, a.mediaMoveFailure)
+	if err != nil {
 		a.mediaMoveError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"destination": plan.Destination})
+	writeJSON(w, http.StatusAccepted, map[string]any{"move": move})
 }
 
 func checkMediaDestination(root *os.Root, name string) error {
@@ -362,14 +373,10 @@ func checkMediaDestination(root *os.Root, name string) error {
 	}
 }
 
-func (a *app) executeMediaMove(ctx context.Context, plan mediaPlan) error {
+func (a *app) executeMediaMove(ctx context.Context, plan mediaPlan, update func(string, int64)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, busy := a.media.moving.LoadOrStore(plan.Source, true); busy {
-		return errMediaBusy
-	}
-	defer a.media.moving.Delete(plan.Source)
 
 	info, err := a.mediaSource(plan.Source)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && !plan.matches(info)) {
@@ -416,8 +423,11 @@ func (a *app) executeMediaMove(ctx context.Context, plan mediaPlan) error {
 		return err
 	}
 	defer library.Remove(tempName)
-	copyErr := copyMedia(ctx, temp, source, plan.Size)
+	copyErr := copyMedia(ctx, temp, source, plan.Size, func(copied int64) {
+		update(moveCopying, copied)
+	})
 	if copyErr == nil {
+		update(moveFinalizing, plan.Size)
 		copyErr = temp.Chmod(fileMode)
 	}
 	if copyErr == nil {
@@ -429,13 +439,7 @@ func (a *app) executeMediaMove(ctx context.Context, plan mediaPlan) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	a.uploadMu.Lock()
-	defer a.uploadMu.Unlock()
-	current, err := a.media.uploads.Lstat(sourceName)
-	if errors.Is(err, os.ErrNotExist) || (err == nil && (!os.SameFile(current, info) || !plan.matches(current))) {
-		return errMediaChanged
-	}
-	if err != nil {
+	if err := a.checkMediaSource(sourceName, info, plan); err != nil {
 		return err
 	}
 	if err := library.Link(tempName, target); err != nil {
@@ -445,10 +449,27 @@ func (a *app) executeMediaMove(ctx context.Context, plan mediaPlan) error {
 	if err := syncMediaFolders(library, parent); err != nil {
 		return errors.Join(fmt.Errorf("sync library folders: %w", err), library.Remove(target))
 	}
-	if err := a.media.uploads.Remove(sourceName); err != nil {
+	if err := a.removeMediaSource(sourceName, info, plan); err != nil {
 		return errors.Join(fmt.Errorf("remove original: %w", err), library.Remove(target))
 	}
 	return nil
+}
+
+func (a *app) checkMediaSource(name string, initial os.FileInfo, plan mediaPlan) error {
+	current, err := a.media.uploads.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && (!os.SameFile(current, initial) || !plan.matches(current))) {
+		return errMediaChanged
+	}
+	return err
+}
+
+func (a *app) removeMediaSource(name string, initial os.FileInfo, plan mediaPlan) error {
+	a.uploadMu.Lock()
+	defer a.uploadMu.Unlock()
+	if err := a.checkMediaSource(name, initial, plan); err != nil {
+		return err
+	}
+	return a.media.uploads.Remove(name)
 }
 
 func syncMediaFolders(root *os.Root, parent string) error {
@@ -466,16 +487,18 @@ func syncMediaFolders(root *os.Root, parent string) error {
 	}
 }
 
-func copyMedia(ctx context.Context, dst, src *os.File, size int64) error {
-	for size > 0 {
+func copyMedia(ctx context.Context, dst, src *os.File, size int64, progress func(int64)) error {
+	var copied int64
+	for copied < size {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, err := io.CopyN(dst, src, min(size, 32<<20))
+		n, err := io.CopyN(dst, src, min(size-copied, 8<<20))
+		copied += n
+		progress(copied)
 		if err != nil {
 			return err
 		}
-		size -= n
 	}
 	return nil
 }

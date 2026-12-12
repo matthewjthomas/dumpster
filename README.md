@@ -132,7 +132,10 @@ Media mode is off by default. When enabled, authenticated Dumpster users can mov
 1. Choose **Move to library** next to a video under **In the dumpster**.
 2. Pick Movies or TV Shows. Dumpster suggests a title, year, and TV episode numbers from the filename when it recognizes them. Correct them as needed, then select **Search TMDB**. If a year filter hides the correct match, clear the year and search again.
 3. Choose the correct match. For TV, enter or check the season and episode; Dumpster verifies that episode in TMDB. Enter season `0` for specials. Use one file per episode; Dumpster does not split multi-episode files or move subtitles and other sidecars.
-4. Select **Preview destination** and review the exact path. Select **Confirm move** only when it looks right. If a file already exists at that path, Dumpster leaves it and the upload untouched.
+4. Select **Preview destination** and review the exact path. Select **Confirm move** to queue the transfer. If a file already exists at that path, Dumpster leaves it and the upload untouched.
+5. Follow the byte count and status under **Library moves**. You can keep using Dumpster or refresh the page while it copies. Dumpster moves one file at a time; the next queued file starts when the current one finishes. The original disappears from Dumpster only after the library copy is saved.
+
+The move queue and recent outcomes are kept while Dumpster is running, not across a container restart. After a restart, queue any unfinished uploads that are still in Dumpster again.
 
 Example paths, relative to their respective library roots:
 
@@ -185,6 +188,8 @@ Endpoints:
 - `DELETE /api/uploads/{id}` — cancel an incomplete upload and delete its partial data
 - `GET /api/files` — list uploaded files
 - `GET /files/{name}` — download a file
+- `POST /api/media/move` — confirm a media preview and queue the move (`202 Accepted` with a move receipt)
+- `GET /api/media/moves` — list your queued, running, and recent media moves, with copied and total bytes
 - `GET /api/me` — show the authenticated Tailscale identity
 - `GET /health` — unauthenticated container health check
 

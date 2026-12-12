@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mediaTestTransport func(*http.Request) (*http.Response, error)
@@ -104,11 +105,17 @@ func TestMediaMovieSearchPreviewAndMove(t *testing.T) {
 	assertFileContents(t, original, "movie bytes")
 	assertMissing(t, target)
 	move := map[string]string{"token": preview["token"]}
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", move, http.StatusOK)
+	receipt := queueMediaTestMove(t, handler, move["token"])
+	done := waitForMediaMove(t, handler, receipt.ID, moveComplete)
+	if done.Copied != int64(len("movie bytes")) {
+		t.Fatalf("completed byte count: %+v", done)
+	}
 	assertFileContents(t, target, "movie bytes")
 	assertMissing(t, original)
 	serveMediaTest(t, handler, http.MethodGet, "/files/"+source, nil, http.StatusNotFound)
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", move, http.StatusConflict)
+	if retry := queueMediaTestMove(t, handler, move["token"]); retry.ID != receipt.ID || retry.State != moveComplete {
+		t.Fatalf("duplicate completion did not return the same receipt: %+v", retry)
+	}
 	files = decodeMediaTest[struct{ Files []fileInfo }](t, serveMediaTest(t, handler, http.MethodGet, "/api/files", nil, http.StatusOK)).Files
 	if len(files) != 0 {
 		t.Fatalf("moved video still listed: %+v", files)
@@ -146,7 +153,8 @@ func TestMediaTVVerifiesEpisodeAndUsesSeasonFolder(t *testing.T) {
 	if preview["episodeTitle"] != "Half Loop" || preview["destination"] != "Severance (2022)/Season 01/Severance (2022) - S01E02 - Half Loop.MKV" {
 		t.Fatal(preview)
 	}
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", map[string]string{"token": preview["token"]}, http.StatusOK)
+	move := queueMediaTestMove(t, handler, preview["token"])
+	waitForMediaMove(t, handler, move.ID, moveComplete)
 	assertFileContents(t, filepath.Join(a.media.tv.Name(), preview["destination"]), "episode")
 	assertMissing(t, filepath.Join(a.dataDir, source))
 }
@@ -164,7 +172,11 @@ func TestMediaStalePreviewAndLibraryCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeMediaTestFile(t, target, "already in library")
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", map[string]string{"token": preview["token"]}, http.StatusConflict)
+	move := queueMediaTestMove(t, handler, preview["token"])
+	failed := waitForMediaMove(t, handler, move.ID, moveFailed)
+	if !strings.Contains(failed.Error, "already exists") {
+		t.Fatalf("collision was not reported: %+v", failed)
+	}
 	serveMediaTest(t, handler, http.MethodPost, "/api/media/preview", request, http.StatusConflict)
 	assertFileContents(t, original, "original")
 	assertFileContents(t, target, "already in library")
@@ -172,7 +184,12 @@ func TestMediaStalePreviewAndLibraryCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeMediaTestFile(t, original, "replacement")
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", map[string]string{"token": preview["token"]}, http.StatusConflict)
+	previousID := move.ID
+	move = queueMediaTestMove(t, handler, preview["token"])
+	failed = waitForMediaMove(t, handler, move.ID, moveFailed)
+	if move.ID == previousID || !strings.Contains(failed.Error, "video changed") {
+		t.Fatalf("changed upload was not reported on a new attempt: %+v", failed)
+	}
 	assertFileContents(t, original, "replacement")
 	assertMissing(t, target)
 }
@@ -193,7 +210,7 @@ func TestMediaDoesNotMoveWithoutValidPreview(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := a.executeMediaMove(ctx, plan); !errors.Is(err, context.Canceled) {
+	if err := a.executeMediaMove(ctx, plan, func(string, int64) {}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled move returned %v", err)
 	}
 	assertFileContents(t, source, "movie")
@@ -223,7 +240,11 @@ func TestMediaRejectsInvalidSourcesAndSymlinkFolders(t *testing.T) {
 		t.Fatal(err)
 	}
 	serveMediaTest(t, handler, http.MethodPost, "/api/media/preview", request, http.StatusConflict)
-	serveMediaTest(t, handler, http.MethodPost, "/api/media/move", map[string]string{"token": preview["token"]}, http.StatusConflict)
+	move := queueMediaTestMove(t, handler, preview["token"])
+	failed := waitForMediaMove(t, handler, move.ID, moveFailed)
+	if !strings.Contains(failed.Error, "symbolic link") {
+		t.Fatalf("blocked library folder was not reported: %+v", failed)
+	}
 	assertMissing(t, filepath.Join(external, "Dune (2021).mkv"))
 	assertFileContents(t, filepath.Join(a.dataDir, request.Source), "local movie")
 }
@@ -250,6 +271,7 @@ func TestMediaDefaultsOffAndRequiresAuthentication(t *testing.T) {
 	for _, endpoint := range []string{"search", "preview", "move"} {
 		serveMediaTest(t, authApp.routes(), http.MethodPost, "/api/media/"+endpoint, mediaRequest{}, http.StatusForbidden)
 	}
+	serveMediaTest(t, authApp.routes(), http.MethodGet, "/api/media/moves", nil, http.StatusForbidden)
 	if _, err := openMediaMode(a.dataDir, a.dataDir, t.TempDir(), tmdbClient{}); err == nil {
 		t.Fatal("accepted upload directory as library root")
 	}
@@ -325,6 +347,43 @@ func decodeMediaTest[T any](t *testing.T, response *httptest.ResponseRecorder) T
 func mediaPreviewTest(t *testing.T, handler http.Handler, request mediaRequest) map[string]string {
 	t.Helper()
 	return decodeMediaTest[map[string]string](t, serveMediaTest(t, handler, http.MethodPost, "/api/media/preview", request, http.StatusOK))
+}
+
+func queueMediaTestMove(t *testing.T, handler http.Handler, token string) mediaMove {
+	t.Helper()
+	response := serveMediaTest(t, handler, http.MethodPost, "/api/media/move", map[string]string{"token": token}, http.StatusAccepted)
+	return decodeMediaTest[struct{ Move mediaMove }](t, response).Move
+}
+
+func listMediaTestMoves(t *testing.T, handler http.Handler) []mediaMove {
+	t.Helper()
+	response := serveMediaTest(t, handler, http.MethodGet, "/api/media/moves", nil, http.StatusOK)
+	return decodeMediaTest[struct{ Moves []mediaMove }](t, response).Moves
+}
+
+func waitForMediaMove(t *testing.T, handler http.Handler, id, state string) mediaMove {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for _, move := range listMediaTestMoves(t, handler) {
+			if move.ID == id {
+				if move.State == state {
+					return move
+				}
+				if !move.active() {
+					t.Fatalf("move %s ended in %s, wanted %s: %s", id, move.State, state, move.Error)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("move %s did not reach %s", id, state)
+		case <-ticker.C:
+		}
+	}
 }
 
 func assertMissing(t *testing.T, name string) {

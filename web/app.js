@@ -7,8 +7,18 @@ const queue = document.querySelector("#queue");
 const concurrentUploads = document.querySelector("#concurrentUploads");
 const jobs = new Map();
 const chunkSize = 32 * 1024 * 1024;
+const libraryMoves = document.querySelector("#libraryMoves");
+const libraryMoveList = document.querySelector("#libraryMoveList");
+const libraryMoveNotice = document.querySelector("#libraryMoveNotice");
+const startingMediaMoves = new Set();
+let mediaMoves = [];
+let mediaModeEnabled = false;
+let movePollTimer;
+let moveListVersion = 0;
+let moveSubmissionError = "";
+let movePollingError = "";
 const mediaElements = Object.fromEntries([
-  "Dialog", "Source", "Controls", "Search", "Kind", "Query", "Year", "Results", "Match",
+  "Dialog", "Source", "Search", "Kind", "Query", "Year", "Results", "Match",
   "Overview", "EpisodeFields", "Season", "Episode", "Preview", "Destination",
   "DestinationPath", "Status", "Cancel", "Confirm",
 ].map((name) => [name, document.querySelector(`#media${name}`)]));
@@ -49,7 +59,10 @@ for (const eventName of ["dragleave", "drop"]) {
   });
 }
 dropZone.addEventListener("drop", (event) => uploadFiles(event.dataTransfer.files));
-document.querySelector("#refreshButton").addEventListener("click", loadFiles);
+document.querySelector("#refreshButton").addEventListener("click", () => {
+  void loadFiles();
+  void loadMediaMoves();
+});
 
 mediaElements.Search.addEventListener("submit", searchMedia);
 mediaElements.Kind.addEventListener("change", resetMediaSearch);
@@ -61,14 +74,11 @@ mediaElements.Episode.addEventListener("input", clearMediaPreview);
 mediaElements.Preview.addEventListener("click", previewMedia);
 mediaElements.Confirm.addEventListener("click", moveMedia);
 mediaElements.Cancel.addEventListener("click", () => mediaElements.Dialog.close());
-mediaElements.Dialog.addEventListener("cancel", (event) => {
-  if (mediaSession?.moving) event.preventDefault();
-});
 mediaElements.Dialog.addEventListener("close", () => {
   if (mediaElements.Dialog.open) return;
   const trigger = mediaSession?.trigger;
   mediaSession = null;
-  (trigger?.isConnected ? trigger : document.querySelector("#refreshButton")).focus();
+  (trigger?.isConnected && !trigger.disabled ? trigger : document.querySelector("#refreshButton")).focus();
 });
 
 async function api(url, options = {}) {
@@ -354,6 +364,16 @@ async function loadFiles() {
     if (version !== fileListVersion) return;
     fileList.replaceChildren(...result.files.map(fileRow));
     emptyState.hidden = result.files.length !== 0;
+    if (mediaModeEnabled !== Boolean(result.mediaMode)) {
+      mediaModeEnabled = Boolean(result.mediaMode);
+      if (mediaModeEnabled) void loadMediaMoves();
+      else {
+        clearTimeout(movePollTimer);
+        moveListVersion++;
+        mediaMoves = [];
+        libraryMoves.hidden = true;
+      }
+    }
   } catch (error) {
     if (version === fileListVersion) showQueueError(error.message);
   }
@@ -383,8 +403,11 @@ function fileRow(file) {
   actions.append(download);
   if (file.media) {
     actions.classList.add("with-media");
-    const move = actionButton("Move to library", "library-button");
-    move.setAttribute("aria-label", `Move ${file.name} to library`);
+    const moving = file.moving || startingMediaMoves.has(file.name) ||
+      mediaMoves.some((move) => move.source === file.name && mediaMoveActive(move));
+    const move = actionButton(moving ? "Move in progress" : "Move to library", "library-button");
+    move.disabled = moving;
+    move.setAttribute("aria-label", moving ? `Move in progress for ${file.name}` : `Move ${file.name} to library`);
     move.addEventListener("click", () => openMedia(file, move));
     actions.append(move);
   }
@@ -499,28 +522,118 @@ async function previewMedia() {
 
 async function moveMedia() {
   const session = mediaSession;
-  if (!session.token || session.moving) return;
-  session.moving = true;
-  mediaElements.Controls.inert = true;
-  mediaElements.Cancel.disabled = true;
-  mediaElements.Confirm.disabled = true;
-  mediaStatus("Moving video… Large files may take a while.");
+  if (!session?.token || startingMediaMoves.has(session.file.name)) return;
+  startingMediaMoves.add(session.file.name);
+  session.trigger.disabled = true;
+  session.trigger.textContent = "Starting move…";
+  session.trigger.setAttribute("aria-label", `Starting move for ${session.file.name}`);
+  moveSubmissionError = "";
+  showLibraryMoveNotice();
+  mediaElements.Dialog.close();
   try {
-    const { destination } = await mediaAPI("move", { token: session.token });
-    const library = mediaElements.Kind.value === "tv" ? "TV Shows" : "Movies";
-    const notice = document.querySelector("#libraryNotice");
-    notice.hidden = false;
-    notice.textContent = `Moved to ${library} / ${destination}`;
-    await loadFiles();
-    mediaElements.Dialog.close();
+    const { move } = await mediaAPI("move", { token: session.token });
+    updateMediaMoves([move, ...mediaMoves.filter((item) => item.id !== move.id)]);
   } catch (error) {
-    mediaStatus(error.message, true);
+    moveSubmissionError = `${session.file.name}: ${error.message}`;
+    session.trigger.disabled = false;
+    session.trigger.textContent = "Move to library";
+    session.trigger.setAttribute("aria-label", `Move ${session.file.name} to library`);
   } finally {
-    session.moving = false;
-    mediaElements.Controls.inert = false;
-    mediaElements.Cancel.disabled = false;
-    mediaElements.Confirm.disabled = false;
+    startingMediaMoves.delete(session.file.name);
+    showLibraryMoveNotice();
+    void loadFiles();
+    void loadMediaMoves();
   }
+}
+
+function mediaMoveActive(move) {
+  return Boolean(move && move.state !== "complete" && move.state !== "failed");
+}
+
+async function loadMediaMoves() {
+  clearTimeout(movePollTimer);
+  if (!mediaModeEnabled) return;
+  const version = ++moveListVersion;
+  try {
+    const { moves } = await api("/api/media/moves", { cache: "no-store" });
+    if (version !== moveListVersion) return;
+    movePollingError = "";
+    updateMediaMoves(moves);
+  } catch {
+    if (version !== moveListVersion) return;
+    movePollingError = mediaMoves.some(mediaMoveActive) ? "Couldn't refresh move progress. Retrying…" : "";
+    showLibraryMoveNotice();
+  } finally {
+    if (version === moveListVersion) {
+      movePollTimer = setTimeout(loadMediaMoves, mediaMoves.some(mediaMoveActive) ? 1000 : 5000);
+    }
+  }
+}
+
+function updateMediaMoves(moves) {
+  const previous = new Map(mediaMoves.map((move) => [move.id, move]));
+  const ids = new Set(moves.map((move) => move.id));
+  const filesChanged = moves.some((move) => {
+    const old = previous.get(move.id);
+    return !old || mediaMoveActive(move) !== mediaMoveActive(old);
+  }) || mediaMoves.some((move) => mediaMoveActive(move) && !ids.has(move.id));
+  const rowsChanged = moves.length !== mediaMoves.length || moves.some((move, index) => {
+    const old = mediaMoves[index];
+    return move.id !== old?.id || move.state !== old.state || move.copied !== old.copied;
+  });
+  mediaMoves = moves;
+  if (rowsChanged) {
+    const ordered = [...moves].sort((a, b) => Number(mediaMoveActive(b)) - Number(mediaMoveActive(a)));
+    libraryMoveList.replaceChildren(...ordered.map(libraryMoveRow));
+  }
+  showLibraryMoveNotice();
+  if (filesChanged) void loadFiles();
+}
+
+function showLibraryMoveNotice() {
+  const error = moveSubmissionError || movePollingError;
+  const message = error || (startingMediaMoves.size ? "Starting library move…" : "");
+  libraryMoveNotice.textContent = message;
+  libraryMoveNotice.classList.toggle("error", Boolean(error));
+  libraryMoveNotice.hidden = !message;
+  libraryMoves.hidden = !message && mediaMoves.length === 0;
+}
+
+function libraryMoveRow(move) {
+  const row = document.createElement("article");
+  row.className = `upload-row${move.state === "failed" ? " error" : ""}`;
+  const heading = document.createElement("div");
+  heading.className = "upload-heading";
+  const name = document.createElement("span");
+  name.className = "upload-name";
+  name.textContent = move.source;
+  name.title = move.source;
+  const status = document.createElement("span");
+  status.className = "upload-status";
+  const percent = move.size ? Math.floor(100 * move.copied / move.size) :
+    (move.state === "complete" || move.state === "finalizing" ? 100 : 0);
+  status.textContent = {
+    queued: "Queued",
+    copying: `Copying · ${percent}% · ${formatBytes(move.copied)} / ${formatBytes(move.size)}`,
+    finalizing: "Finishing move…",
+    complete: "Moved",
+    failed: "Move failed",
+  }[move.state];
+  heading.append(name, status);
+  row.append(heading);
+  if (mediaMoveActive(move)) {
+    const bar = document.createElement("progress");
+    bar.className = "library-move-progress";
+    bar.max = 100;
+    bar.value = percent;
+    bar.setAttribute("aria-label", `Copy progress for ${move.source}`);
+    row.append(bar);
+  }
+  const detail = document.createElement("p");
+  detail.className = "library-move-detail";
+  detail.textContent = move.error || `${move.kind === "tv" ? "TV Shows" : "Movies"} / ${move.destination}`;
+  row.append(detail);
+  return row;
 }
 
 function fileURL(name) {
